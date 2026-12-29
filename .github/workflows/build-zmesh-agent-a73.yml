@@ -111,19 +111,12 @@ jobs:
           mkdir -p "$OUT"
 
           # 与 ZWRT 包 Makefile 的 ZMESH_AGENT_MOD_ZWRT 配置一致：
-          # BASE_SRCS + backend_zwrt + backhaul，不编入 QWRT；不启用 -Werror（SDK GCC 可能更新）。
+          # src/common 全部 + src/agent 全部 + backend_zwrt.c；不编入 QWRT/MiWiFi 后端；不启用 -Werror。
+          # 用通配自动包含后续新增的 agent 源文件（如 2.0.0 起的 zmesh_onboard_fsm.c）。
           SRCS=(
-            src/common/zmesh_common.c
-            src/common/zmesh_crypto.c
-            src/common/zmesh_1905.c
-            src/agent/zmesh_agent_core.c
-            src/agent/zmesh_agent_modules.c
-            src/agent/zmesh_agent_net.c
-            src/agent/zmesh_fttr_adopt.c
-            src/agent/zmesh_agent_main.c
+            src/common/*.c
+            src/agent/*.c
             src/backends/backend_zwrt.c
-            src/agent/zmesh_backhaul.c
-            src/agent/zmesh_backhaul_sys.c
           )
           CFLAGS=(
             -std=gnu11 -Os -static -Wall -Wextra -Wno-error
