@@ -5,7 +5,9 @@ name: Build zmesh-agent for Xiaomi BE7000 (aarch64 / ZWRT next agent)
 # 源码来源：fxfall/ZWRT 的 next 分支里的 package/fxfall/zmesh-agent（旧 fxfall/zmesh-agent 仓库停在 r7，没有 radio_cfg）。
 # 编译方式：OpenWrt 官方 qualcommbe/ipq95xx SDK 的 aarch64-openwrt-linux-musl 工具链，
 #          按 ZWRT 包 Makefile 的源码清单直接静态编译 ZWRT 后端（ZMESH_AGENT_MOD_ZWRT，
-#          含 backend_zwrt + backhaul），不启用 QWRT 后端，也不依赖 Makefile.standalone 的 cross 目标。
+#          含 backend_zwrt + backhaul），可选同时编入 MiWiFi 后端（ZMESH_AGENT_MOD_MIWIFI，
+#          include_miwifi=true，默认开启，一份产物同时供 BE7000 的 --backend zwrt 与
+#          红米 AX5400 电竞版 RB06 等原厂固件的 --backend miwifi 使用），不启用 QWRT 后端。
 
 on:
   workflow_dispatch:
@@ -14,6 +16,14 @@ on:
         description: "fxfall/ZWRT 的 ref（分支/标签，默认 next）"
         required: false
         default: "next"
+      include_miwifi:
+        description: "同时编入 Xiaomi MiWiFi 后端（RB06 等原厂固件节点用 --backend miwifi）"
+        required: false
+        type: choice
+        default: "true"
+        options:
+          - "true"
+          - "false"
   push:
     branches: [main, master]
     paths:
@@ -35,6 +45,7 @@ jobs:
     env:
       ZWRT_REPO: https://github.com/fxfall/ZWRT.git
       ZWRT_REF: ${{ github.event.inputs.zwrt_ref || 'next' }}
+      INCLUDE_MIWIFI: ${{ github.event.inputs.include_miwifi || 'true' }}
       ZWRT_AGENT_SUBDIR: package/fxfall/zmesh-agent/zmesh-agent
       SDK_BASE: https://downloads.openwrt.org/snapshots/targets/qualcommbe/ipq95xx
 
@@ -110,14 +121,26 @@ jobs:
           ZWRT_COMMIT=$(git -C "$PWD/zwrt-src" rev-parse HEAD)
           mkdir -p "$OUT"
 
-          # 与 ZWRT 包 Makefile 的 ZMESH_AGENT_MOD_ZWRT 配置一致：
-          # src/common 全部 + src/agent 全部 + backend_zwrt.c；不编入 QWRT/MiWiFi 后端；不启用 -Werror。
-          # 用通配自动包含后续新增的 agent 源文件（如 2.0.0 起的 zmesh_onboard_fsm.c）。
-          SRCS=(
-            src/common/*.c
-            src/agent/*.c
-            src/backends/backend_zwrt.c
+          # 注意：必须先 cd 进源码目录再收集文件。之前在仓库根目录写
+          # SRCS=( src/common/*.c ... ) 时通配匹配不到任何文件，bash 会把
+          # 字面量 "src/common/*.c" 直接传给 gcc，报 "No such file or directory"。
+          # 这里用 find 生成真实路径，不再依赖 shell 通配。
+          cd "$SRC"
+          SRCS=()
+          while IFS= read -r f; do
+            SRCS+=("$f")
+          done < <(
+            { find src/common src/agent -maxdepth 1 -type f -name '*.c'; echo src/backends/backend_zwrt.c; } | sort -u
           )
+
+          EXTRA_CFLAGS=()
+          case "${INCLUDE_MIWIFI:-true}" in
+            true|1|yes)
+              SRCS+=(src/backends/backend_miwifi.c)
+              EXTRA_CFLAGS+=(-DZMESH_AGENT_MOD_MIWIFI)
+              ;;
+          esac
+
           CFLAGS=(
             -std=gnu11 -Os -static -Wall -Wextra -Wno-error
             -DZMESH_STATIC_ONLY -DZMESH_AGENT_MOD_ZWRT
@@ -126,18 +149,22 @@ jobs:
             -Iinclude
           )
 
-          cd "$SRC"
+          echo "SRC count: ${#SRCS[@]} (include_miwifi=${INCLUDE_MIWIFI:-true})"
+          printf '  %s\n' "${SRCS[@]}"
+          [ "${#SRCS[@]}" -ge 12 ] || { echo "源码文件不全"; find src -maxdepth 2 -type f | sort; exit 1; }
+
           {
             echo "=== build $(date -u +%FT%TZ) ==="
             echo "ZWRT commit: ${ZWRT_COMMIT}"
             echo "CC: ${PREFIX}gcc"
+            echo "include_miwifi: ${INCLUDE_MIWIFI:-true}"
             "${PREFIX}gcc" --version | head -n1
             echo "--- zmesh-agent (full, WSC) ---"
-            "${PREFIX}gcc" "${CFLAGS[@]}" "${SRCS[@]}" -o "$OUT/zmesh-agent"
+            "${PREFIX}gcc" "${CFLAGS[@]}" "${EXTRA_CFLAGS[@]}" "${SRCS[@]}" -o "$OUT/zmesh-agent"
             "${PREFIX}strip" --strip-all "$OUT/zmesh-agent"
             gzip -9 -c "$OUT/zmesh-agent" > "$OUT/zmesh-agent.gz"
             echo "--- zmesh-agent-nowsc (no WSC) ---"
-            "${PREFIX}gcc" "${CFLAGS[@]}" -DZMESH_NO_WSC "${SRCS[@]}" -o "$OUT/zmesh-agent-nowsc"
+            "${PREFIX}gcc" "${CFLAGS[@]}" "${EXTRA_CFLAGS[@]}" -DZMESH_NO_WSC "${SRCS[@]}" -o "$OUT/zmesh-agent-nowsc"
             "${PREFIX}strip" --strip-all "$OUT/zmesh-agent-nowsc"
             gzip -9 -c "$OUT/zmesh-agent-nowsc" > "$OUT/zmesh-agent-nowsc.gz"
             "${PREFIX}size" "$OUT/zmesh-agent" "$OUT/zmesh-agent-nowsc"
@@ -160,6 +187,14 @@ jobs:
           if ! strings agent-build/aarch64/zmesh-agent | grep -q 'radio_cfg'; then
             echo "警告: 产物中未找到 radio_cfg 字符串，可能源码不是支持射频设置的新版"
           fi
+          case "${INCLUDE_MIWIFI:-true}" in
+            true|1|yes)
+              if ! strings agent-build/aarch64/zmesh-agent | grep -q 'Xiaomi MiWiFi'; then
+                echo "include_miwifi=true 但产物中未找到 MiWiFi 后端"; exit 1
+              fi
+              echo "MiWiFi backend: present"
+              ;;
+          esac
 
       - name: Assemble dist
         run: |
@@ -177,7 +212,10 @@ jobs:
             echo "source_commit=$(git -C zwrt-src rev-parse HEAD)"
             echo "source_subdir=${ZWRT_AGENT_SUBDIR}"
             grep -E '^(PKG_VERSION|PKG_RELEASE):=' "zwrt-src/${ZWRT_AGENT_SUBDIR}/Makefile" || true
-            echo "backend=zwrt (ZMESH_AGENT_MOD_ZWRT=1, no QWRT)"
+            case "${INCLUDE_MIWIFI:-true}" in
+              true|1|yes) echo "backends=zwrt+miwifi (ZMESH_AGENT_MOD_ZWRT=1 ZMESH_AGENT_MOD_MIWIFI=1, no QWRT)" ;;
+              *)          echo "backend=zwrt (ZMESH_AGENT_MOD_ZWRT=1, no QWRT, no MiWiFi)" ;;
+            esac
           } > dist/BUILD_INFO.txt
           (cd dist && sha256sum zmesh-agent zmesh-agent-nowsc zmesh-agent.init > SHA256SUMS)
           echo "--- dist ---"
